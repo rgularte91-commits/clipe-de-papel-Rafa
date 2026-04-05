@@ -4,9 +4,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  agentWakeupRequests,
   companies,
   createDb,
   executionWorkspaces,
+  heartbeatRuns,
   instanceSettings,
   issueComments,
   issueInboxArchives,
@@ -18,6 +20,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { issueService } from "../services/issues.ts";
 
@@ -857,5 +860,537 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     expect(followUp.executionWorkspaceSettings).toEqual({
       mode: "operator_branch",
     });
+  });
+});
+
+describeEmbeddedPostgres("issueService execution ownership handoffs", () => {
+  let db!: ReturnType<typeof createDb>;
+  let svc!: ReturnType<typeof issueService>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issues-execution-locks-");
+    db = createDb(tempDb.connectionString);
+    svc = issueService(db);
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(issueComments);
+    await db.delete(issueInboxArchives);
+    await db.delete(activityLog);
+    await db.delete(issues);
+    await db.delete(agentWakeupRequests);
+    await db.delete(heartbeatRuns);
+    await db.delete(executionWorkspaces);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    await db.delete(agents);
+    await db.delete(instanceSettings);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("clears stale execution ownership when review routes back to builder", async () => {
+    const companyId = randomUUID();
+    const staffAgentId = randomUUID();
+    const builderAgentId = randomUUID();
+    const staffRunId = randomUUID();
+    const builderRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: staffAgentId,
+        companyId,
+        name: "Staff Engineer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: builderAgentId,
+        companyId,
+        name: "Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: staffRunId,
+        companyId,
+        agentId: staffAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "cancelled",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:24:00.000Z"),
+        finishedAt: new Date("2026-04-05T15:24:30.000Z"),
+      },
+      {
+        id: builderRunId,
+        companyId,
+        agentId: builderAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:25:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Route failed review back to Builder",
+      status: "in_review",
+      priority: "high",
+      assigneeAgentId: staffAgentId,
+      checkoutRunId: null,
+      executionRunId: staffRunId,
+      executionAgentNameKey: "staff-engineer",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    const rerouted = await svc.update(issueId, {
+      status: "todo",
+      assigneeAgentId: builderAgentId,
+    });
+
+    expect(rerouted).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: builderAgentId,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+      }),
+    );
+
+    const checkedOut = await svc.checkout(issueId, builderAgentId, ["todo"], builderRunId);
+
+    expect(checkedOut).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: builderAgentId,
+        checkoutRunId: builderRunId,
+        executionRunId: builderRunId,
+      }),
+    );
+  });
+
+  it("clears execution ownership when the owning run performs the handoff itself", async () => {
+    const companyId = randomUUID();
+    const staffAgentId = randomUUID();
+    const builderAgentId = randomUUID();
+    const staffRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: staffAgentId,
+        companyId,
+        name: "Staff Engineer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: builderAgentId,
+        companyId,
+        name: "Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values({
+      id: staffRunId,
+      companyId,
+      agentId: staffAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "running",
+      contextSnapshot: { issueId },
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Safe handoff from reviewer to builder",
+      status: "in_review",
+      priority: "high",
+      assigneeAgentId: staffAgentId,
+      checkoutRunId: null,
+      executionRunId: staffRunId,
+      executionAgentNameKey: "staff-engineer",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    const rerouted = await svc.update(
+      issueId,
+      {
+        status: "todo",
+        assigneeAgentId: builderAgentId,
+      },
+      {
+        actorAgentId: staffAgentId,
+        actorRunId: staffRunId,
+      },
+    );
+
+    expect(rerouted).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: builderAgentId,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+      }),
+    );
+  });
+
+  it("preserves live execution ownership on reassignment without interrupt", async () => {
+    const companyId = randomUUID();
+    const staffAgentId = randomUUID();
+    const builderAgentId = randomUUID();
+    const staffRunId = randomUUID();
+    const builderRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: staffAgentId,
+        companyId,
+        name: "Staff Engineer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: builderAgentId,
+        companyId,
+        name: "Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: staffRunId,
+        companyId,
+        agentId: staffAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:24:00.000Z"),
+      },
+      {
+        id: builderRunId,
+        companyId,
+        agentId: builderAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:25:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Live reassignment should keep execution lock",
+      status: "in_review",
+      priority: "high",
+      assigneeAgentId: staffAgentId,
+      checkoutRunId: null,
+      executionRunId: staffRunId,
+      executionAgentNameKey: "staff-engineer",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    const reassigned = await svc.update(issueId, {
+      status: "todo",
+      assigneeAgentId: builderAgentId,
+    });
+
+    expect(reassigned).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: builderAgentId,
+        checkoutRunId: null,
+        executionRunId: staffRunId,
+        executionAgentNameKey: "staff-engineer",
+      }),
+    );
+
+    await expect(svc.checkout(issueId, builderAgentId, ["todo"], builderRunId)).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  it("defers assignment wakeups while prior execution ownership is still live", async () => {
+    const companyId = randomUUID();
+    const staffAgentId = randomUUID();
+    const builderAgentId = randomUUID();
+    const staffRunId = randomUUID();
+    const issueId = randomUUID();
+    const heartbeat = heartbeatService(db);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: staffAgentId,
+        companyId,
+        name: "Staff Engineer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: builderAgentId,
+        companyId,
+        name: "Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values({
+      id: staffRunId,
+      companyId,
+      agentId: staffAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "running",
+      contextSnapshot: { issueId },
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Deferred wakeup on reassignment",
+      status: "todo",
+      priority: "high",
+      assigneeAgentId: builderAgentId,
+      checkoutRunId: null,
+      executionRunId: staffRunId,
+      executionAgentNameKey: "staff-engineer",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    const wake = await heartbeat.wakeup(builderAgentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      contextSnapshot: { issueId },
+    });
+
+    expect(wake).toBeNull();
+
+    const [deferred] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, builderAgentId));
+
+    expect(deferred).toEqual(
+      expect.objectContaining({
+        agentId: builderAgentId,
+        companyId,
+        status: "deferred_issue_execution",
+        reason: "issue_execution_deferred",
+        runId: null,
+      }),
+    );
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+
+    expect(issue?.executionRunId).toBe(staffRunId);
+
+    const builderRuns = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, builderAgentId));
+
+    expect(builderRuns).toHaveLength(0);
+  });
+
+  it("clears execution ownership on release so another run can pick the issue up", async () => {
+    const companyId = randomUUID();
+    const originalAgentId = randomUUID();
+    const nextAgentId = randomUUID();
+    const originalRunId = randomUUID();
+    const nextRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: originalAgentId,
+        companyId,
+        name: "Original Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: nextAgentId,
+        companyId,
+        name: "Next Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: originalRunId,
+        companyId,
+        agentId: originalAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:24:00.000Z"),
+      },
+      {
+        id: nextRunId,
+        companyId,
+        agentId: nextAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:25:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Released issue should not keep stale execution ownership",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: originalAgentId,
+      checkoutRunId: originalRunId,
+      executionRunId: originalRunId,
+      executionAgentNameKey: "original-builder",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    const released = await svc.release(issueId, originalAgentId, originalRunId);
+
+    expect(released).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: null,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+      }),
+    );
+
+    const reclaimed = await svc.checkout(issueId, nextAgentId, ["todo"], nextRunId);
+
+    expect(reclaimed).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: nextRunId,
+        executionRunId: nextRunId,
+      }),
+    );
   });
 });

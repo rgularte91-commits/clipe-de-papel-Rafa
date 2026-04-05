@@ -62,6 +62,13 @@ function applyStatusSideEffects(
   return patch;
 }
 
+function clearExecutionOwnership(patch: Partial<typeof issues.$inferInsert>) {
+  patch.checkoutRunId = null;
+  patch.executionRunId = null;
+  patch.executionAgentNameKey = null;
+  patch.executionLockedAt = null;
+}
+
 export interface IssueFilters {
   status?: string;
   assigneeAgentId?: string;
@@ -115,6 +122,10 @@ type DbReader = Pick<Db, "select">;
 type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId"> & {
   labelIds?: string[];
   inheritExecutionWorkspaceFromIssueId?: string | null;
+};
+type IssueUpdateActor = {
+  actorAgentId?: string | null;
+  actorRunId?: string | null;
 };
 
 function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
@@ -685,6 +696,24 @@ export function issueService(db: Db) {
     return TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status);
   }
 
+  async function canClearExecutionOwnershipOnUpdate(
+    existing: typeof issues.$inferSelect,
+    actor?: IssueUpdateActor,
+  ) {
+    if (!existing.executionRunId) return true;
+
+    if (
+      actor?.actorRunId &&
+      actor.actorAgentId &&
+      existing.executionRunId === actor.actorRunId &&
+      existing.assigneeAgentId === actor.actorAgentId
+    ) {
+      return true;
+    }
+
+    return isTerminalOrMissingHeartbeatRun(existing.executionRunId);
+  }
+
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
@@ -1228,7 +1257,11 @@ export function issueService(db: Db) {
       });
     },
 
-    update: async (id: string, data: Partial<typeof issues.$inferInsert> & { labelIds?: string[] }) => {
+    update: async (
+      id: string,
+      data: Partial<typeof issues.$inferInsert> & { labelIds?: string[] },
+      actor?: IssueUpdateActor,
+    ) => {
       const existing = await db
         .select()
         .from(issues)
@@ -1289,14 +1322,15 @@ export function issueService(db: Db) {
       if (issueData.status && issueData.status !== "cancelled") {
         patch.cancelledAt = null;
       }
-      if (issueData.status && issueData.status !== "in_progress") {
-        patch.checkoutRunId = null;
-      }
-      if (
+      const leavesActiveExecutionStage = issueData.status !== undefined && issueData.status !== "in_progress";
+      const assigneeChanged =
         (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== existing.assigneeAgentId) ||
-        (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId)
+        (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId);
+      if (
+        (leavesActiveExecutionStage || assigneeChanged) &&
+        await canClearExecutionOwnershipOnUpdate(existing, actor)
       ) {
-        patch.checkoutRunId = null;
+        clearExecutionOwnership(patch);
       }
 
       return db.transaction(async (tx) => {
@@ -1581,6 +1615,9 @@ export function issueService(db: Db) {
           status: "todo",
           assigneeAgentId: null,
           checkoutRunId: null,
+          executionRunId: null,
+          executionAgentNameKey: null,
+          executionLockedAt: null,
           updatedAt: new Date(),
         })
         .where(eq(issues.id, id))
