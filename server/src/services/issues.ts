@@ -127,6 +127,7 @@ type IssueUpdateActor = {
   actorAgentId?: string | null;
   actorRunId?: string | null;
 };
+type HeartbeatRunReader = Pick<Db, "select">;
 
 function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
   if (actorRunId) return checkoutRunId === actorRunId;
@@ -686,8 +687,8 @@ export function issueService(db: Db) {
     );
   }
 
-  async function isTerminalOrMissingHeartbeatRun(runId: string) {
-    const run = await db
+  async function isTerminalOrMissingHeartbeatRun(reader: HeartbeatRunReader, runId: string) {
+    const run = await reader
       .select({ status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
@@ -697,6 +698,7 @@ export function issueService(db: Db) {
   }
 
   async function canClearExecutionOwnershipOnUpdate(
+    reader: HeartbeatRunReader,
     existing: typeof issues.$inferSelect,
     actor?: IssueUpdateActor,
   ) {
@@ -711,7 +713,7 @@ export function issueService(db: Db) {
       return true;
     }
 
-    return isTerminalOrMissingHeartbeatRun(existing.executionRunId);
+    return isTerminalOrMissingHeartbeatRun(reader, existing.executionRunId);
   }
 
   async function adoptStaleCheckoutRun(input: {
@@ -720,7 +722,7 @@ export function issueService(db: Db) {
     actorRunId: string;
     expectedCheckoutRunId: string;
   }) {
-    const stale = await isTerminalOrMissingHeartbeatRun(input.expectedCheckoutRunId);
+    const stale = await isTerminalOrMissingHeartbeatRun(db, input.expectedCheckoutRunId);
     if (!stale) return null;
 
     const now = new Date();
@@ -1326,26 +1328,45 @@ export function issueService(db: Db) {
       const assigneeChanged =
         (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== existing.assigneeAgentId) ||
         (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId);
-      if (
-        (leavesActiveExecutionStage || assigneeChanged) &&
-        await canClearExecutionOwnershipOnUpdate(existing, actor)
-      ) {
-        clearExecutionOwnership(patch);
-      }
-
       return db.transaction(async (tx) => {
-        const defaultCompanyGoal = await getDefaultCompanyGoal(tx, existing.companyId);
+        await tx.execute(
+          sql`select id from issues where id = ${id} and company_id = ${existing.companyId} for update`,
+        );
+
+        const current = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.id, id), eq(issues.companyId, existing.companyId)))
+          .then((rows) => rows[0] ?? null);
+        if (!current) return null;
+
+        if (issueData.status) {
+          assertTransition(current.status, issueData.status);
+        }
+
+        const currentAssigneeChanged =
+          (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== current.assigneeAgentId) ||
+          (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== current.assigneeUserId);
+
+        if (
+          (leavesActiveExecutionStage || currentAssigneeChanged) &&
+          await canClearExecutionOwnershipOnUpdate(tx, current, actor)
+        ) {
+          clearExecutionOwnership(patch);
+        }
+
+        const defaultCompanyGoal = await getDefaultCompanyGoal(tx, current.companyId);
         const [currentProjectGoalId, nextProjectGoalId] = await Promise.all([
-          getProjectDefaultGoalId(tx, existing.companyId, existing.projectId),
+          getProjectDefaultGoalId(tx, current.companyId, current.projectId),
           getProjectDefaultGoalId(
             tx,
-            existing.companyId,
-            issueData.projectId !== undefined ? issueData.projectId : existing.projectId,
+            current.companyId,
+            issueData.projectId !== undefined ? issueData.projectId : current.projectId,
           ),
         ]);
         patch.goalId = resolveNextIssueGoalId({
-          currentProjectId: existing.projectId,
-          currentGoalId: existing.goalId,
+          currentProjectId: current.projectId,
+          currentGoalId: current.goalId,
           currentProjectGoalId,
           projectId: issueData.projectId,
           goalId: issueData.goalId,
@@ -1360,7 +1381,7 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
         if (nextLabelIds !== undefined) {
-          await syncIssueLabels(updated.id, existing.companyId, nextLabelIds, tx);
+          await syncIssueLabels(updated.id, current.companyId, nextLabelIds, tx);
         }
         const [enriched] = await withIssueLabels(tx, [updated]);
         return enriched;
@@ -1583,50 +1604,75 @@ export function issueService(db: Db) {
       });
     },
 
-    release: async (id: string, actorAgentId?: string, actorRunId?: string | null) => {
-      const existing = await db
-        .select()
-        .from(issues)
-        .where(eq(issues.id, id))
-        .then((rows) => rows[0] ?? null);
+    release: async (id: string, actorAgentId?: string, actorRunId?: string | null) =>
+      db.transaction(async (tx) => {
+        await tx.execute(sql`select id from issues where id = ${id} for update`);
 
-      if (!existing) return null;
-      if (actorAgentId && existing.assigneeAgentId && existing.assigneeAgentId !== actorAgentId) {
-        throw conflict("Only assignee can release issue");
-      }
-      if (
-        actorAgentId &&
-        existing.status === "in_progress" &&
-        existing.assigneeAgentId === actorAgentId &&
-        existing.checkoutRunId &&
-        !sameRunLock(existing.checkoutRunId, actorRunId ?? null)
-      ) {
-        throw conflict("Only checkout run can release issue", {
-          issueId: existing.id,
-          assigneeAgentId: existing.assigneeAgentId,
-          checkoutRunId: existing.checkoutRunId,
-          actorRunId: actorRunId ?? null,
-        });
-      }
+        const current = await tx
+          .select()
+          .from(issues)
+          .where(eq(issues.id, id))
+          .then((rows) => rows[0] ?? null);
 
-      const updated = await db
-        .update(issues)
-        .set({
-          status: "todo",
-          assigneeAgentId: null,
-          checkoutRunId: null,
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
+        if (!current) return null;
+
+        const actorOwnsCheckout =
+          current.checkoutRunId != null && sameRunLock(current.checkoutRunId, actorRunId ?? null);
+        const actorOwnsExecution = actorRunId != null && current.executionRunId === actorRunId;
+        const actorStillOwnsIssue = !actorAgentId || current.assigneeAgentId === actorAgentId;
+
+        if (
+          actorAgentId &&
+          current.assigneeAgentId &&
+          current.assigneeAgentId !== actorAgentId &&
+          !actorOwnsCheckout &&
+          !actorOwnsExecution
+        ) {
+          throw conflict("Only assignee can release issue");
+        }
+
+        if (
+          actorAgentId &&
+          actorStillOwnsIssue &&
+          current.status === "in_progress" &&
+          current.checkoutRunId &&
+          !sameRunLock(current.checkoutRunId, actorRunId ?? null)
+        ) {
+          throw conflict("Only checkout run can release issue", {
+            issueId: current.id,
+            assigneeAgentId: current.assigneeAgentId,
+            checkoutRunId: current.checkoutRunId,
+            actorRunId: actorRunId ?? null,
+          });
+        }
+
+        const patch: Partial<typeof issues.$inferInsert> = {
           updatedAt: new Date(),
-        })
-        .where(eq(issues.id, id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
-      if (!updated) return null;
-      const [enriched] = await withIssueLabels(db, [updated]);
-      return enriched;
-    },
+        };
+
+        if (actorStillOwnsIssue) {
+          patch.status = "todo";
+          patch.assigneeAgentId = null;
+          clearExecutionOwnership(patch);
+        } else if (actorOwnsCheckout || actorOwnsExecution) {
+          if (current.status === "in_progress" && current.assigneeAgentId) {
+            return (await withIssueLabels(tx, [current]))[0] ?? null;
+          }
+          clearExecutionOwnership(patch);
+        } else {
+          return (await withIssueLabels(tx, [current]))[0] ?? null;
+        }
+
+        const updated = await tx
+          .update(issues)
+          .set(patch)
+          .where(eq(issues.id, id))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+        if (!updated) return null;
+        const [enriched] = await withIssueLabels(tx, [updated]);
+        return enriched;
+      }),
 
     listLabels: (companyId: string) =>
       db.select().from(labels).where(eq(labels.companyId, companyId)).orderBy(asc(labels.name), asc(labels.id)),

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -875,18 +875,27 @@ describeEmbeddedPostgres("issueService execution ownership handoffs", () => {
   }, 20_000);
 
   afterEach(async () => {
-    await db.delete(issueComments);
-    await db.delete(issueInboxArchives);
-    await db.delete(activityLog);
-    await db.delete(issues);
-    await db.delete(agentWakeupRequests);
-    await db.delete(heartbeatRuns);
-    await db.delete(executionWorkspaces);
-    await db.delete(projectWorkspaces);
-    await db.delete(projects);
-    await db.delete(agents);
-    await db.delete(instanceSettings);
-    await db.delete(companies);
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local client_min_messages = warning`);
+      await tx.execute(sql`
+        TRUNCATE TABLE
+          activity_log,
+          issue_comments,
+          issue_inbox_archives,
+          issues,
+          heartbeat_run_events,
+          heartbeat_runs,
+          agent_wakeup_requests,
+          agent_runtime_state,
+          execution_workspaces,
+          project_workspaces,
+          projects,
+          agents,
+          companies,
+          instance_settings
+        RESTART IDENTITY CASCADE
+      `);
+    });
   });
 
   afterAll(async () => {
@@ -1290,6 +1299,130 @@ describeEmbeddedPostgres("issueService execution ownership handoffs", () => {
     expect(builderRuns).toHaveLength(0);
   });
 
+  it("does not clear a fresh execution owner queued between update read and write", async () => {
+    const companyId = randomUUID();
+    const staffAgentId = randomUUID();
+    const builderAgentId = randomUUID();
+    const staleStaffRunId = randomUUID();
+    const freshRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: staffAgentId,
+        companyId,
+        name: "Staff Engineer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: builderAgentId,
+        companyId,
+        name: "Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values({
+      id: staleStaffRunId,
+      companyId,
+      agentId: staffAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "cancelled",
+      contextSnapshot: { issueId },
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+      finishedAt: new Date("2026-04-05T15:24:30.000Z"),
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Update should not clear a fresh execution owner",
+      status: "in_review",
+      priority: "high",
+      assigneeAgentId: staffAgentId,
+      checkoutRunId: null,
+      executionRunId: staleStaffRunId,
+      executionAgentNameKey: "staff-engineer",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    let hookInjected = false;
+    const delayedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (callback: Parameters<typeof db.transaction>[0]) => {
+            if (!hookInjected) {
+              hookInjected = true;
+              await target.insert(heartbeatRuns).values({
+                id: freshRunId,
+                companyId,
+                agentId: staffAgentId,
+                invocationSource: "assignment",
+                triggerDetail: "system",
+                status: "queued",
+                contextSnapshot: { issueId },
+              });
+              await target
+                .update(issues)
+                .set({
+                  executionRunId: freshRunId,
+                  executionAgentNameKey: "staff engineer",
+                  executionLockedAt: new Date("2026-04-05T15:24:05.000Z"),
+                })
+                .where(eq(issues.id, issueId));
+            }
+            return target.transaction(callback);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof db;
+    const delayedSvc = issueService(delayedDb);
+
+    const updated = await delayedSvc.update(issueId, {
+      status: "todo",
+      assigneeAgentId: builderAgentId,
+    });
+
+    expect(updated).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: builderAgentId,
+        checkoutRunId: null,
+        executionRunId: freshRunId,
+        executionAgentNameKey: "staff engineer",
+      }),
+    );
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+
+    expect(issue?.executionRunId).toBe(freshRunId);
+  });
+
   it("clears execution ownership on release so another run can pick the issue up", async () => {
     const companyId = randomUUID();
     const originalAgentId = randomUUID();
@@ -1384,6 +1517,311 @@ describeEmbeddedPostgres("issueService execution ownership handoffs", () => {
     const reclaimed = await svc.checkout(issueId, nextAgentId, ["todo"], nextRunId);
 
     expect(reclaimed).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: nextRunId,
+        executionRunId: nextRunId,
+      }),
+    );
+  });
+
+  it("does not overwrite a newer reroute when the prior run releases late", async () => {
+    const companyId = randomUUID();
+    const originalAgentId = randomUUID();
+    const nextAgentId = randomUUID();
+    const originalRunId = randomUUID();
+    const nextRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: originalAgentId,
+        companyId,
+        name: "Original Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: nextAgentId,
+        companyId,
+        name: "Next Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: originalRunId,
+        companyId,
+        agentId: originalAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:24:00.000Z"),
+      },
+      {
+        id: nextRunId,
+        companyId,
+        agentId: nextAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:25:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Late release should preserve rerouted assignee",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: originalAgentId,
+      checkoutRunId: originalRunId,
+      executionRunId: originalRunId,
+      executionAgentNameKey: "original-builder",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    let hookInjected = false;
+    const delayedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (callback: Parameters<typeof db.transaction>[0]) => {
+            if (!hookInjected) {
+              hookInjected = true;
+              await target
+                .update(issues)
+                .set({
+                  status: "todo",
+                  assigneeAgentId: nextAgentId,
+                  updatedAt: new Date("2026-04-05T15:24:05.000Z"),
+                })
+                .where(eq(issues.id, issueId));
+            }
+            return target.transaction(callback);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof db;
+    const delayedSvc = issueService(delayedDb);
+
+    const released = await delayedSvc.release(issueId, originalAgentId, originalRunId);
+
+    expect(released).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+      }),
+    );
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+
+    expect(issue).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "todo",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: null,
+        executionRunId: null,
+      }),
+    );
+
+    const reclaimed = await svc.checkout(issueId, nextAgentId, ["todo"], nextRunId);
+
+    expect(reclaimed).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: nextRunId,
+        executionRunId: nextRunId,
+      }),
+    );
+  });
+
+  it("preserves the live checkout lock on an in-progress reroute until the old run is terminal", async () => {
+    const companyId = randomUUID();
+    const originalAgentId = randomUUID();
+    const nextAgentId = randomUUID();
+    const originalRunId = randomUUID();
+    const nextRunId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: originalAgentId,
+        companyId,
+        name: "Original Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: nextAgentId,
+        companyId,
+        name: "Next Builder",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: originalRunId,
+        companyId,
+        agentId: originalAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:24:00.000Z"),
+      },
+      {
+        id: nextRunId,
+        companyId,
+        agentId: nextAgentId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "queued",
+        contextSnapshot: { issueId },
+        startedAt: new Date("2026-04-05T15:25:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Late release should preserve in-progress reroute checkout ownership",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: originalAgentId,
+      checkoutRunId: originalRunId,
+      executionRunId: originalRunId,
+      executionAgentNameKey: "original-builder",
+      executionLockedAt: new Date("2026-04-05T15:24:00.000Z"),
+      startedAt: new Date("2026-04-05T15:24:00.000Z"),
+    });
+
+    let hookInjected = false;
+    const delayedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (callback: Parameters<typeof db.transaction>[0]) => {
+            if (!hookInjected) {
+              hookInjected = true;
+              await target
+                .update(issues)
+                .set({
+                  assigneeAgentId: nextAgentId,
+                  updatedAt: new Date("2026-04-05T15:24:05.000Z"),
+                })
+                .where(eq(issues.id, issueId));
+            }
+            return target.transaction(callback);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof db;
+    const delayedSvc = issueService(delayedDb);
+
+    const released = await delayedSvc.release(issueId, originalAgentId, originalRunId);
+
+    expect(released).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: originalRunId,
+        executionRunId: originalRunId,
+      }),
+    );
+
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "succeeded",
+        finishedAt: new Date("2026-04-05T15:24:30.000Z"),
+      })
+      .where(eq(heartbeatRuns.id, originalRunId));
+
+    await db
+      .update(issues)
+      .set({
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        updatedAt: new Date("2026-04-05T15:24:30.000Z"),
+      })
+      .where(eq(issues.id, issueId));
+
+    const ownership = await svc.assertCheckoutOwner(issueId, nextAgentId, nextRunId);
+
+    expect(ownership).toEqual(
+      expect.objectContaining({
+        id: issueId,
+        status: "in_progress",
+        assigneeAgentId: nextAgentId,
+        checkoutRunId: nextRunId,
+        adoptedFromRunId: originalRunId,
+      }),
+    );
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+
+    expect(issue).toEqual(
       expect.objectContaining({
         id: issueId,
         status: "in_progress",
