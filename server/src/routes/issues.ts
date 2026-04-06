@@ -1149,7 +1149,10 @@ export function issueRoutes(
     }
     let issue;
     try {
-      issue = await svc.update(id, updateFields);
+      issue = await svc.update(id, updateFields, {
+        actorAgentId: actor.agentId ?? null,
+        actorRunId: actor.runId ?? null,
+      });
     } catch (err) {
       if (err instanceof HttpError && err.status === 422) {
         logger.warn(
@@ -1656,7 +1659,10 @@ export function issueRoutes(
     let currentIssue = issue;
 
     if (reopenRequested && isClosed) {
-      const reopenedIssue = await svc.update(id, { status: "todo" });
+      const reopenedIssue = await svc.update(id, { status: "todo" }, {
+        actorAgentId: actor.agentId ?? null,
+        actorRunId: actor.runId ?? null,
+      });
       if (!reopenedIssue) {
         res.status(404).json({ error: "Issue not found" });
         return;
